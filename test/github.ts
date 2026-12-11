@@ -1098,7 +1098,7 @@ describe('GitHub', () => {
   });
 
   describe('createFileOnNewBranch', () => {
-    it('forks a new branch if the branch does not exist', async () => {
+    it('creates a new branch atomically if the branch does not exist', async () => {
       req = req
         .get('/repos/fake/fake/git/ref/heads%2Fbase-branch')
         .reply(200, {
@@ -1106,28 +1106,46 @@ describe('GitHub', () => {
             sha: 'abc123',
           },
         })
+        .get('/repos/fake/fake/git/commits/abc123')
+        .reply(200, {
+          tree: {
+            sha: 'base-tree-sha',
+          },
+        })
+        .post('/repos/fake/fake/git/trees', body => {
+          expect(body.base_tree).to.eql('base-tree-sha');
+          expect(body.tree).to.eql([
+            {
+              path: 'new-file.txt',
+              mode: '100644',
+              type: 'blob',
+              content: 'some contents',
+            },
+          ]);
+          return body;
+        })
+        .reply(201, {
+          sha: 'new-tree-sha',
+        })
+        .post('/repos/fake/fake/git/commits', body => {
+          expect(body.message).to.eql('Saving release notes');
+          expect(body.tree).to.eql('new-tree-sha');
+          expect(body.parents).to.eql(['abc123']);
+          return body;
+        })
+        .reply(201, {
+          sha: 'new-commit-sha',
+          html_url: 'https://github.com/fake/fake/commit/new-commit-sha',
+        })
         .get('/repos/fake/fake/git/ref/heads%2Fnew-branch')
         .reply(404)
         .post('/repos/fake/fake/git/refs', body => {
           expect(body.ref).to.eql('refs/heads/new-branch');
-          expect(body.sha).to.eql('abc123');
+          expect(body.sha).to.eql('new-commit-sha');
           return body;
         })
         .reply(201, {
-          object: {sha: 'abc123'},
-        })
-        .put('/repos/fake/fake/contents/new-file.txt', body => {
-          expect(body.message).to.eql('Saving release notes');
-          expect(body.branch).to.eql('new-branch');
-          expect(Buffer.from(body.content, 'base64').toString('utf-8')).to.eql(
-            'some contents'
-          );
-          return body;
-        })
-        .reply(201, {
-          content: {
-            html_url: 'https://github.com/fake/fake/blob/new-file.txt',
-          },
+          object: {sha: 'new-commit-sha'},
         });
       const url = await github.createFileOnNewBranch(
         'new-file.txt',
@@ -1135,15 +1153,50 @@ describe('GitHub', () => {
         'new-branch',
         'base-branch'
       );
-      expect(url).to.eql('https://github.com/fake/fake/blob/new-file.txt');
+      expect(url).to.eql(
+        'https://github.com/fake/fake/blob/new-branch/new-file.txt'
+      );
     });
-    it('reuses an existing branch', async () => {
+    it('updates an existing branch atomically and preserves UTF-8 contents', async () => {
+      const contents = '### ⚠ BREAKING CHANGES\n\n* 日本語 🎉';
       req = req
         .get('/repos/fake/fake/git/ref/heads%2Fbase-branch')
         .reply(200, {
           object: {
             sha: 'abc123',
           },
+        })
+        .get('/repos/fake/fake/git/commits/abc123')
+        .reply(200, {
+          tree: {
+            sha: 'base-tree-sha',
+          },
+        })
+        .post('/repos/fake/fake/git/trees', body => {
+          expect(body.base_tree).to.eql('base-tree-sha');
+          expect(body.tree).to.eql([
+            {
+              path: 'new-file.txt',
+              mode: '100644',
+              type: 'blob',
+              content: contents,
+            },
+          ]);
+          return body;
+        })
+        .reply(201, {
+          sha: 'new-tree-sha',
+        })
+        .post('/repos/fake/fake/git/commits', body => {
+          expect(body.message).to.eql('Saving release notes');
+          expect(body.tree).to.eql('new-tree-sha');
+          expect(body.parents).to.eql(['abc123']);
+          return body;
+        })
+        .reply(201, {
+          sha: 'new-commit-sha',
+          html_url:
+            'https://github.enterprise.local/fake/fake/commit/new-commit-sha',
         })
         .get('/repos/fake/fake/git/ref/heads%2Fnew-branch')
         .reply(200, {
@@ -1153,32 +1206,55 @@ describe('GitHub', () => {
         })
         .patch('/repos/fake/fake/git/refs/heads%2Fnew-branch', body => {
           expect(body.force).to.be.true;
-          expect(body.sha).to.eql('abc123');
+          expect(body.sha).to.eql('new-commit-sha');
           return body;
         })
         .reply(200, {
-          object: {sha: 'abc123'},
-        })
-        .put('/repos/fake/fake/contents/new-file.txt', body => {
-          expect(body.message).to.eql('Saving release notes');
-          expect(body.branch).to.eql('new-branch');
-          expect(Buffer.from(body.content, 'base64').toString('utf-8')).to.eql(
-            'some contents'
-          );
-          return body;
-        })
-        .reply(201, {
-          content: {
-            html_url: 'https://github.com/fake/fake/blob/new-file.txt',
-          },
+          object: {sha: 'new-commit-sha'},
         });
       const url = await github.createFileOnNewBranch(
         'new-file.txt',
-        'some contents',
+        contents,
         'new-branch',
         'base-branch'
       );
-      expect(url).to.eql('https://github.com/fake/fake/blob/new-file.txt');
+      expect(url).to.eql(
+        'https://github.enterprise.local/fake/fake/blob/new-branch/new-file.txt'
+      );
+    });
+    it('does not touch the target branch if commit creation fails', async () => {
+      req = req
+        .get('/repos/fake/fake/git/ref/heads%2Fbase-branch')
+        .reply(200, {
+          object: {
+            sha: 'abc123',
+          },
+        })
+        .get('/repos/fake/fake/git/commits/abc123')
+        .reply(200, {
+          tree: {
+            sha: 'base-tree-sha',
+          },
+        })
+        .post('/repos/fake/fake/git/trees')
+        .reply(201, {
+          sha: 'new-tree-sha',
+        })
+        .post('/repos/fake/fake/git/commits')
+        .reply(500, {message: 'Internal Server Error'});
+      let error: Error | undefined;
+      try {
+        await github.createFileOnNewBranch(
+          'new-file.txt',
+          'some contents',
+          'new-branch',
+          'base-branch'
+        );
+      } catch (e) {
+        error = e as Error;
+      }
+      expect(error).to.not.be.undefined;
+      req.done();
     });
   });
 

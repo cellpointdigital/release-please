@@ -827,9 +827,11 @@ export class GitHubApi {
 
   /**
    * Create a single file on a new branch based on an existing
-   * branch. This will force-push to that branch.
+   * branch. Builds the tree and commit first and then updates the branch
+   * ref atomically so an interrupted write never leaves the branch without
+   * the file.
    * @param {string} filename Filename with path in the repository
-   * @param {string} contents Contents of the file
+   * @param {string} contents Contents of the file (UTF-8)
    * @param {string} newBranchName Name of the new branch
    * @param {string} baseBranchName Name of the base branch (where
    *   new branch is forked from)
@@ -841,31 +843,6 @@ export class GitHubApi {
     newBranchName: string,
     baseBranchName: string
   ): Promise<string> {
-    // create or update new branch to match base branch
-    await this.forkBranch(newBranchName, baseBranchName);
-
-    // use the single file upload API
-    const {
-      data: {content},
-    } = await this.octokit.repos.createOrUpdateFileContents({
-      owner: this.repository.owner,
-      repo: this.repository.repo,
-      path: filename,
-      // contents need to be base64 encoded
-      content: Buffer.from(contents, 'binary').toString('base64'),
-      message: 'Saving release notes',
-      branch: newBranchName,
-    });
-    return content?.html_url || '';
-  }
-
-  /**
-   * Fork a branch from a base branch.
-   */
-  private async forkBranch(
-    targetBranchName: string,
-    baseBranchName: string
-  ): Promise<string> {
     const baseBranchSha = await this.getBranchSha(baseBranchName);
     if (!baseBranchSha) {
       throw new ConfigurationError(
@@ -874,25 +851,63 @@ export class GitHubApi {
         `${this.repository.owner}/${this.repository.repo}`
       );
     }
-    if (await this.getBranchSha(targetBranchName)) {
-      const branchSha = await this.updateBranchSha(
-        targetBranchName,
-        baseBranchSha
-      );
+
+    const {
+      data: {
+        tree: {sha: baseTreeSha},
+      },
+    } = await this.octokit.git.getCommit({
+      owner: this.repository.owner,
+      repo: this.repository.repo,
+      commit_sha: baseBranchSha,
+    });
+
+    const normalizedPath = filename.replace(/^\/+/, '');
+    const {
+      data: {sha: treeSha},
+    } = await this.octokit.git.createTree({
+      owner: this.repository.owner,
+      repo: this.repository.repo,
+      base_tree: baseTreeSha,
+      tree: [
+        {
+          path: normalizedPath,
+          mode: '100644',
+          type: 'blob',
+          content: contents,
+        },
+      ],
+    });
+
+    const {data: commit} = await this.octokit.git.createCommit({
+      owner: this.repository.owner,
+      repo: this.repository.repo,
+      message: 'Saving release notes',
+      tree: treeSha,
+      parents: [baseBranchSha],
+    });
+
+    if (await this.getBranchSha(newBranchName)) {
+      const branchSha = await this.updateBranchSha(newBranchName, commit.sha);
       this.logger.debug(
-        `Updated ${targetBranchName} to match ${baseBranchName} at ${branchSha}`
+        `Updated ${newBranchName} atomically from ${baseBranchName} to ${branchSha}`
       );
-      return branchSha;
     } else {
-      const branchSha = await this.createNewBranch(
-        targetBranchName,
-        baseBranchSha
-      );
+      const branchSha = await this.createNewBranch(newBranchName, commit.sha);
       this.logger.debug(
-        `Created ${targetBranchName} from ${baseBranchName} at ${branchSha}`
+        `Created ${newBranchName} atomically from ${baseBranchName} at ${branchSha}`
       );
-      return branchSha;
     }
+
+    let host = 'https://github.com';
+    if (commit.html_url) {
+      try {
+        host = new URL(commit.html_url).origin;
+      } catch {
+        // Fall back to default GitHub host if html_url is not a valid URL.
+      }
+    }
+    return `${host}/${this.repository.owner}/${this.repository.repo}/blob/${newBranchName}/${normalizedPath}`;
   }
 
   /**
