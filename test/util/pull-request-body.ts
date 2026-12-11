@@ -238,5 +238,43 @@ describe('PullRequestBody', () => {
       const pullRequestBody = new PullRequestBody(data);
       snapshot(pullRequestBody.toString());
     });
+
+    // https://github.com/googleapis/release-please/issues/2899
+    it('preserves escaped angle brackets across a merged-PR double parse', () => {
+      const data = [
+        {
+          version: Version.parse('1.28.0'),
+          notes: '* deploy via task deploy:&lt;version&gt;',
+        },
+        {
+          component: 'pkg-a',
+          version: Version.parse('1.0.1'),
+          notes: '* deploy via task deploy:&lt;version&gt;',
+        },
+        {
+          component: 'pkg-b',
+          version: Version.parse('2.0.1'),
+          notes: '* deploy via task deploy:&lt;version&gt;',
+        },
+        {
+          component: 'pkg-c',
+          version: Version.parse('3.0.1'),
+          notes: '* unrelated',
+        },
+      ];
+      // Pass 1, as done by Manifest.findMergedReleasePullRequests.
+      const pass1 = PullRequestBody.parse(new PullRequestBody(data).toString());
+      // Pass 2, as done by every Strategy.buildRelease.
+      const pass2 = PullRequestBody.parse(pass1!.toString());
+      expect(pass2?.releaseData.map(release => release.component)).to.eql([
+        undefined,
+        'pkg-a',
+        'pkg-b',
+        'pkg-c',
+      ]);
+      expect(pass2?.releaseData[0].notes).to.eql(
+        '* deploy via task deploy:&lt;version&gt;'
+      );
+    });
   });
 });
